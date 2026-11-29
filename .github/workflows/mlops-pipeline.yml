@@ -1,0 +1,206 @@
+# Pipeline MLOps + GitOps de UrbanOS (Fase III)
+# CI: estilo -> pruebas de código y datos -> entrenamiento con compuertas de calidad
+# CD: imagen Docker del ai-service -> GHCR -> actualización GitOps -> despliegue simulado
+name: mlops-pipeline
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["infra/gitops/**", "docs/**", "**.md"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  PYTHON_VERSION: "3.11"
+  MODELO_VERSION_BASE: "1.0.0"
+  MODELO_VERSION_CANDIDATO: "1.1.0"
+  MLFLOW_TRACKING_URI: sqlite:///ml/mlflow.db
+  MLFLOW_DISABLE_AGENT_HINT: "1"
+
+jobs:
+  calidad-codigo:
+    name: 1. Calidad de código (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ml/pipeline/requirements-pipeline.txt
+      - run: pip install -r ml/pipeline/requirements-pipeline.txt
+      - run: ruff check ml/pipeline ml/tests --config ml/ruff.toml
+
+  pruebas:
+    name: 2a. Pruebas del pipeline (datos, modelo y monitoreo)
+    needs: calidad-codigo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ml/pipeline/requirements-pipeline.txt
+      - run: pip install -r ml/pipeline/requirements-pipeline.txt
+      - name: pytest (datos, modelo y monitoreo)
+        run: python -m pytest ml/tests -v --junitxml=ml/reports/pytest.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporte-pruebas
+          path: ml/reports/pytest.xml
+
+  pruebas-ai-service:
+    name: 2b. Pruebas del servicio de IA (FastAPI)
+    needs: calidad-codigo
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ai-service/requirements.txt
+      - run: pip install -r requirements.txt pytest==9.2.0 httpx==0.28.1
+      - name: pytest del ai-service (salud, detectar, clasificar, privacidad)
+        run: python -m pytest -v --junitxml=reporte-ai-service.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporte-pruebas-ai-service
+          path: ai-service/reporte-ai-service.xml
+
+  entrenamiento:
+    name: 3. Datos, entrenamiento, versionado y monitoreo
+    needs: [pruebas, pruebas-ai-service]
+    runs-on: ubuntu-latest
+    outputs:
+      version_desplegar: ${{ steps.decision.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ml/pipeline/requirements-pipeline.txt
+      - run: pip install -r ml/pipeline/requirements-pipeline.txt
+      - name: Generar datos (entorno simulado, reproducible)
+        run: python -m ml.pipeline.generar_datos
+      - name: Validar datos (si falla, se detiene el pipeline)
+        run: python -m ml.pipeline.validar_datos
+      - name: Entrenar, comparar y aplicar compuertas de calidad
+        run: python -m ml.pipeline.entrenar --version ${{ env.MODELO_VERSION_BASE }}
+      - name: Monitoreo (drift PSI y desempeño en lote nuevo)
+        run: python -m ml.pipeline.monitoreo --version ${{ env.MODELO_VERSION_BASE }}
+      - name: Optimización (reentrenar con datos recientes)
+        run: python -m ml.pipeline.optimizar --version-actual ${{ env.MODELO_VERSION_BASE }} --version-nueva ${{ env.MODELO_VERSION_CANDIDATO }}
+      - name: Decidir versión a desplegar
+        id: decision
+        run: |
+          VERSION=$(python -c "import json;d=json.load(open('ml/reports/optimizacion.json'))['decision'];print(d.split('v')[-1])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "### Modelo a desplegar: v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          python -c "import json;print(json.dumps(json.load(open('ml/reports/model_card.json'))['metricas'],indent=2))" >> "$GITHUB_STEP_SUMMARY"
+      - name: Guardar artefactos versionados (modelos, reportes, MLflow)
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelo-y-reportes-run${{ github.run_number }}
+          path: |
+            ml/models/
+            ml/reports/
+            ml/mlflow.db
+            mlruns/
+          retention-days: 30
+
+  imagen-docker:
+    name: 4. Construir y publicar imagen del ai-service
+    needs: entrenamiento
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      imagen: ${{ steps.nombre.outputs.imagen }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: nombre
+        run: echo "imagen=ghcr.io/${GITHUB_REPOSITORY,,}/ai-service:${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./ai-service
+          push: true
+          tags: ${{ steps.nombre.outputs.imagen }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            urbanos.modelo.deterioro_tramos=${{ needs.entrenamiento.outputs.version_desplegar }}
+
+  gitops:
+    name: 5. GitOps - actualizar estado deseado en el repo
+    needs: [entrenamiento, imagen-docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Actualizar infra/gitops/despliegue.yaml
+        run: |
+          python - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("infra/gitops/despliegue.yaml")
+          s = p.read_text()
+          cambios = {
+              "imagen": "${{ needs.imagen-docker.outputs.imagen }}",
+              "modelo_deterioro_tramos": '"${{ needs.entrenamiento.outputs.version_desplegar }}"',
+              "ultimo_commit": "${{ github.sha }}",
+          }
+          for clave, valor in cambios.items():
+              s = re.sub(rf"^{clave}:.*$", f"{clave}: {valor}", s, flags=re.M)
+          p.write_text(s)
+          print(s)
+          PY
+      - name: Commit y etiqueta de versión
+        run: |
+          git config user.name "urbanos-bot"
+          git config user.email "urbanos-bot@users.noreply.github.com"
+          git add infra/gitops/despliegue.yaml
+          git commit -m "chore(gitops): desplegar modelo v${{ needs.entrenamiento.outputs.version_desplegar }} [skip ci]" || echo "Sin cambios"
+          git push
+          TAG="modelo-v${{ needs.entrenamiento.outputs.version_desplegar }}-run${{ github.run_number }}"
+          git tag -a "$TAG" -m "Modelo deterioro por tramos v${{ needs.entrenamiento.outputs.version_desplegar }}"
+          git push origin "$TAG"
+
+  despliegue-simulado:
+    name: 6. Despliegue simulado y prueba de humo
+    needs: gitops
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Leer estado deseado (GitOps) y desplegar
+        run: |
+          IMAGEN=$(grep '^imagen:' infra/gitops/despliegue.yaml | awk '{print $2}')
+          PUERTO=$(grep '^puerto:' infra/gitops/despliegue.yaml | awk '{print $2}')
+          SALUD=$(grep '^ruta_salud:' infra/gitops/despliegue.yaml | awk '{print $2}')
+          echo "Desplegando $IMAGEN"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker run -d --name ai-service -p $PUERTO:$PUERTO "$IMAGEN"
+          for i in $(seq 1 30); do
+            if curl -sf "http://localhost:$PUERTO$SALUD" > /dev/null; then
+              echo "Servicio arriba en el intento $i"; exit 0
+            fi
+            sleep 3
+          done
+          echo "El servicio no respondió"; docker logs ai-service; exit 1
