@@ -36,3 +36,13 @@ uploads/
 ml/actividad5/mlflow.db
 ml/actividad5/mlartifacts/
 ml/actividad5/mlruns/
+
+# Fase III - artefactos generados por el pipeline
+ml/data/pipeline/
+ml/models/*.joblib
+ml/reports/
+ml/mlflow.db
+ml/mlartifacts/
+mlartifacts/
+mlruns/
+.venv-fase3/

@@ -1,0 +1,12 @@
+# Fuente de verdad del despliegue (GitOps).
+# Este archivo lo actualiza el pipeline de GitHub Actions; no se edita a mano.
+# Lo que diga aquí es lo que debe estar corriendo en el entorno.
+servicio: urbanos-ai-service
+entorno: simulado
+imagen: pendiente
+modelo_deterioro_tramos: pendiente
+puerto: 8001
+ruta_salud: /salud
+replicas: 1
+actualizado_por: pipeline
+ultimo_commit: pendiente
