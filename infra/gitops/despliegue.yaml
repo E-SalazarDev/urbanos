@@ -3,10 +3,10 @@
 # Lo que diga aquí es lo que debe estar corriendo en el entorno.
 servicio: urbanos-ai-service
 entorno: simulado
-imagen: pendiente
-modelo_deterioro_tramos: pendiente
+imagen: ghcr.io/e-salazardev/urbanos/ai-service:9d51ec4
+modelo_deterioro_tramos: "1.1.0"
 puerto: 8001
 ruta_salud: /salud
 replicas: 1
 actualizado_por: pipeline
-ultimo_commit: pendiente
+ultimo_commit: 9d51ec4b013798a9be2ce30587077e59d602948d
